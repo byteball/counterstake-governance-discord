@@ -1,3 +1,4 @@
+const { ethers } = require('ethers');
 const DAG = require('aabot/dag.js');
 const conf = require('ocore/conf.js');
 const network = require('ocore/network.js');
@@ -44,6 +45,15 @@ function watchBaseGovernanceAas() {
 	});
 }
 
+function formatParamValue(name, value, main_aa){
+	if (!['min_stake', 'large_threshold'].includes(name) || value === undefined || value === null)
+		return value;
+	if (!Number.isInteger(main_aa.stake_decimals) || main_aa.stake_decimals < 0 || !/^\d+$/.test(String(value)))
+		return value;
+	const amount = ethers.formatUnits(String(value), main_aa.stake_decimals);
+	return main_aa.stake_symbol ? `${amount} ${main_aa.stake_symbol}` : amount;
+}
+
 eventBus.on('aa_response', async function(objResponse){
 	if(objResponse.response.error)
 		return console.log('ignored response with error: ' + objResponse.response.error);
@@ -54,6 +64,10 @@ eventBus.on('aa_response', async function(objResponse){
 		const event = await governanceEvents.treatResponseFromGovernanceAA(objResponse, main_aa.asset);
 		if (!isAfterScanStartDate(event.timestamp, conf.scan_start_date))
 			return;
+		if (event.value !== undefined)
+			event.value = formatParamValue(event.name, event.value, main_aa);
+		if (event.leader_value !== undefined)
+			event.leader_value = formatParamValue(event.name, event.leader_value, main_aa);
 
 		const aa_name = main_aa.aa_address + ' - ' + main_aa.symbol + ' on Obyte (' + (governance_aa.is_import ? 'import' : 'export') + ')';
 		governanceDiscord.announceEvent(aa_name, main_aa.symbol, main_aa.decimals, conf.counterstake_base_url + main_aa.aa_address, event);
@@ -82,17 +96,25 @@ async function indexAndWatchGovernanceAA(governanceAA){
 
 async function indexAllCounterstakeAaParams(mainAAAddress, isImport){
 	const mainAADefinition = await DAG.readAADefinition(mainAAAddress);
-	const asset = isImport ? (await DAG.readAAStateVar(mainAAAddress, "asset")) : mainAADefinition[1].params.asset;
-	const decimals = mainAADefinition[1].params.asset_decimals;
+	const params = mainAADefinition[1].params;
+	const asset = isImport ? (await DAG.readAAStateVar(mainAAAddress, "asset")) : (params.asset || 'base');
+	const decimals = asset == 'base' ? 9 : params.asset_decimals;
 	const governance_aa = await DAG.readAAStateVar(mainAAAddress, "governance_aa");
-	const symbol = await DAG.readAAStateVar(conf.token_registry_AA_address, 'a2s_' + asset);
+	const symbol = asset == 'base' ? 'GB' : await DAG.readAAStateVar(conf.token_registry_AA_address, 'a2s_' + asset);
+	const stake_asset = isImport ? (params.stake_asset || 'base') : asset;
+	const stake_decimals = stake_asset == 'base' ? 9 : (isImport ? params.stake_asset_decimals : decimals);
+	const stake_symbol = stake_asset == 'base'
+		? 'GB'
+		: (stake_asset === asset ? symbol : await DAG.readAAStateVar(conf.token_registry_AA_address, 'a2s_' + stake_asset));
 
 	assocCounterstakeAAs[mainAAAddress] = {
 		aa_address: mainAAAddress,
 		governance_aa: governance_aa,
 		asset: asset,
-		decimals: asset == 'base' ? 9 : decimals,
-		symbol: asset == 'base' ? 'GB' : symbol
+		decimals: decimals,
+		symbol: symbol,
+		stake_decimals: stake_decimals,
+		stake_symbol: stake_symbol
 	}
 }
 
