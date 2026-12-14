@@ -1,14 +1,11 @@
-const axios = require('axios');
 const { eventsForV1 } = require('../eventsForV1');
 const sleep = require('../../utils/sleep');
-const scheduleSqdRequest = require('./sqdRequestScheduler');
+const { fetchSqdBlocks } = require('./sqdRequestScheduler');
 const getErrorMessage = require('../../utils/getErrorMessage');
 
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_DELAY_MS = 2000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const SQD_SCAN_BLOCK_RANGE = 50000;
-const SQD_PORTAL_BASE_URL = 'https://portal.sqd.dev/datasets';
 
 const DATASETS = {
 	Ethereum: 'ethereum-mainnet',
@@ -155,17 +152,6 @@ function getSqdRequestBody(contracts, fromBlock, toBlock) {
 	return body;
 }
 
-function parseSqdBlocks(data) {
-	const text = typeof data === 'string' ? data : String(data || '');
-	const trimmed = text.trim();
-	if (!trimmed) return [];
-	if (trimmed.startsWith('[')) return JSON.parse(trimmed);
-	return trimmed.split('\n')
-		.map(line => line.trim())
-		.filter(Boolean)
-		.map(line => JSON.parse(line));
-}
-
 function getTransactionByIndex(block) {
 	const transactions = new Map();
 	for (const tx of block.transactions || []) {
@@ -265,56 +251,29 @@ async function getSqdTargetCallsByContract(network, contracts, fromBlock, option
 		? Math.min(maxEndBlock, startBlock + SQD_SCAN_BLOCK_RANGE - 1)
 		: startBlock + SQD_SCAN_BLOCK_RANGE - 1;
 
-	const requestOptions = {
-		headers: { 'Content-Type': 'application/json' },
-		responseType: 'text',
-		timeout: DEFAULT_REQUEST_TIMEOUT_MS,
-	};
+	let safeCursorBlock = startBlock - 1;
 	let nextBlock = startBlock;
 	const contractsByAddress = new Map(contracts.map(contract => [contract.address.toLowerCase(), contract]));
 	for (;;) {
 		const body = getSqdRequestBody(contracts, nextBlock, endBlock);
-		const response = await requestWithRetry(
-			async () => {
-				try {
-					return await scheduleSqdRequest(() => (
-						axios.post(`${SQD_PORTAL_BASE_URL}/${dataset}/stream`, body, requestOptions)
-					));
-				} catch (e) {
-					if (![503, 529].includes(e.response?.status)) throw e;
-					const workerResponse = await scheduleSqdRequest(() => axios.get(
-						`${SQD_PORTAL_BASE_URL}/${dataset}/${body.fromBlock}/worker`,
-						{ timeout: DEFAULT_REQUEST_TIMEOUT_MS }
-					));
-					const workerUrl = String(workerResponse.data || '').trim();
-					if (!workerUrl.startsWith(`${SQD_PORTAL_BASE_URL}/`)) {
-						throw Error(`bad SQD worker URL ${workerUrl}`);
-					}
-					return scheduleSqdRequest(() => axios.post(workerUrl, body, requestOptions));
-				}
-			},
-			`sqd trace calls ${network} ${contracts.length} contracts`
+		const { status, blocks, lastBlockNumber } = await fetchSqdBlocks(
+			dataset,
+			body,
+			`sqd trace calls ${network} ${contracts.length} contracts ${nextBlock}-${endBlock}`
 		);
-		const blocks = parseSqdBlocks(response.data);
-		if (!blocks.length) break;
+		if (status === 204) break;
 
-		let lastBlockNumber = null;
 		for (const block of blocks) {
-			if (!block.header || block.header.number === undefined) continue;
-			lastBlockNumber = normalizeBlockNumber(block.header.number);
 			for (const { contract, call } of getCallsFromBlock(block, contractsByAddress)) {
 				callsByAddress.get(contract.address.toLowerCase()).push(call);
 			}
 		}
-		if (lastBlockNumber === null) break;
+		safeCursorBlock = Math.min(lastBlockNumber, endBlock);
 		if (lastBlockNumber >= endBlock) break;
-		if (lastBlockNumber < nextBlock) {
-			throw Error(`SQD stream did not advance for ${network}: ${lastBlockNumber} < ${nextBlock}`);
-		}
 		nextBlock = lastBlockNumber + 1;
 	}
 
-	return { callsByAddress, safeCursorBlock: endBlock };
+	return { callsByAddress, safeCursorBlock };
 }
 
 function isSqdScanSupported(network, contract) {

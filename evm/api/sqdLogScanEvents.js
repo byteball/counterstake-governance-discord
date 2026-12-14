@@ -1,17 +1,14 @@
-const axios = require('axios');
 const { ethers } = require('ethers');
 const { getAbiByType } = require('../abi/getAbiByType');
 const DataFetcher = require('../controllers/DataFetcher');
 const Formatter = require('../controllers/Formatter');
 const sleep = require('../../utils/sleep');
-const scheduleSqdRequest = require('./sqdRequestScheduler');
+const { fetchSqdBlocks } = require('./sqdRequestScheduler');
 const getErrorMessage = require('../../utils/getErrorMessage');
 
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_DELAY_MS = 2000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const SQD_LOG_SCAN_BLOCK_RANGE = 50000;
-const SQD_PORTAL_BASE_URL = 'https://portal.sqd.dev/datasets';
 const DATASETS = {
 	Ethereum: 'ethereum-mainnet',
 	BSC: 'binance-mainnet',
@@ -63,44 +60,18 @@ async function requestWithRetry(fn, logContext) {
 }
 
 async function getSqdLogBlocks(dataset, body, logContext) {
-	const requestOptions = {
-		headers: { 'Content-Type': 'application/json' },
-		responseType: 'text',
-		timeout: DEFAULT_REQUEST_TIMEOUT_MS,
-	};
 	const blocks = [];
 	let cursorBlock = body.fromBlock - 1;
 	while (cursorBlock < body.toBlock) {
 		const nextBody = { ...body, fromBlock: cursorBlock + 1 };
-		const response = await requestWithRetry(async () => {
-			try {
-				return await scheduleSqdRequest(() => (
-					axios.post(`${SQD_PORTAL_BASE_URL}/${dataset}/stream`, nextBody, requestOptions)
-				));
-			} catch (e) {
-				if (![503, 529].includes(e.response?.status)) throw e;
-				const workerResponse = await scheduleSqdRequest(() => axios.get(
-					`${SQD_PORTAL_BASE_URL}/${dataset}/${nextBody.fromBlock}/worker`,
-					{ timeout: DEFAULT_REQUEST_TIMEOUT_MS }
-				));
-				const workerUrl = String(workerResponse.data || '').trim();
-				if (!workerUrl.startsWith(`${SQD_PORTAL_BASE_URL}/`)) {
-					throw Error(`bad SQD worker URL ${workerUrl}`);
-				}
-				return scheduleSqdRequest(() => axios.post(workerUrl, nextBody, requestOptions));
-			}
-		}, `${logContext} ${nextBody.fromBlock}-${body.toBlock}`);
-		const batch = parseSqdBlocks(response.data);
-		if (!batch.length) {
-			if (response.status === 200) cursorBlock = body.toBlock;
-			break;
-		}
-		const lastBlockNumber = Number(batch[batch.length - 1]?.header?.number);
-		if (!Number.isFinite(lastBlockNumber) || lastBlockNumber < nextBody.fromBlock) {
-			throw Error(`SQD log stream did not advance for ${dataset}`);
-		}
+		const { status, blocks: batch, lastBlockNumber } = await fetchSqdBlocks(
+			dataset,
+			nextBody,
+			`${logContext} ${nextBody.fromBlock}-${body.toBlock}`
+		);
+		if (status === 204) break;
 		blocks.push(...batch);
-		cursorBlock = lastBlockNumber;
+		cursorBlock = Math.min(lastBlockNumber, body.toBlock);
 	}
 	return { blocks, cursorBlock };
 }
@@ -143,17 +114,6 @@ async function getStartBlock(network, fromBlock, options) {
 		cache.set(key, getBlockForTimestamp(options.provider, timestamp));
 	}
 	return cache.get(key);
-}
-
-function parseSqdBlocks(data) {
-	const text = typeof data === 'string' ? data : String(data || '');
-	const trimmed = text.trim();
-	if (!trimmed) return [];
-	if (trimmed.startsWith('[')) return JSON.parse(trimmed);
-	return trimmed.split('\n')
-		.map(line => line.trim())
-		.filter(Boolean)
-		.map(line => JSON.parse(line));
 }
 
 function getEventInterface(type) {
@@ -320,6 +280,7 @@ async function getSqdLogScanEventsByContract(network, contracts, provider, fromB
 			} catch (e) {
 				continue;
 			}
+			if (!parsed) continue;
 			const transaction = transactions.get(Number(log.transactionIndex));
 			const event = contract.type === 'governance'
 				? parseGovernanceLog(contract, parsed, block, transaction)
