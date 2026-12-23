@@ -19,7 +19,7 @@ class Formatter {
 			return `${amount} ${meta.stakeAsset.symbol}`
 		}
 
-		return value;
+		return typeof value === 'bigint' ? value.toString() : value;
 	}
 }
 

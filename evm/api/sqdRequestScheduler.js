@@ -1,6 +1,7 @@
 const axios = require('axios');
 const sleep = require('../../utils/sleep');
 const getErrorMessage = require('../../utils/getErrorMessage');
+const stringifyWithBigInt = require('../../utils/stringifyWithBigInt');
 
 const SQD_REQUEST_INTERVAL_MS = 550;
 const DEFAULT_RATE_LIMIT_DELAY_MS = 10000;
@@ -19,7 +20,7 @@ let queue = Promise.resolve();
 const streamCooldownUntil = new Map();
 
 function getResponseText(data) {
-	return typeof data === 'string' ? data : JSON.stringify(data || '');
+	return typeof data === 'string' ? data : stringifyWithBigInt(data || '');
 }
 
 function isTransientSqdText(data) {
