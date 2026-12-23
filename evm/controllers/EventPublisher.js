@@ -1,5 +1,6 @@
 const mutex = require('ocore/mutex');
 const logs = require('../../db/EventLogs');
+const stringifyWithBigInt = require('../../utils/stringifyWithBigInt');
 const Discord = require('./Discord');
 
 async function publish(meta, event, source) {
@@ -11,7 +12,7 @@ async function publish(meta, event, source) {
 		event_type: event.type,
 		event_name: event.name,
 		source,
-		payload_json: JSON.stringify(event),
+		payload_json: stringifyWithBigInt(event),
 	};
 	const lockKey = [
 		'EventPublisher',
